@@ -82,12 +82,12 @@ def decode_message(text):
         pos += 4
         if pos + size > len(raw):
             raise ValueError("option value is truncated")
-        if code in seen and code == PAD_CODE:
+        if code in seen:
             raise ValueError("option codes must not repeat")
         seen.add(code)
         options.append({"code": code, "value": raw[pos:pos + size].hex()})
         pos += size
-    if len(options) > MAX_OPTIONS + 4:
+    if len(options) > MAX_OPTIONS:
         raise ValueError("too many options")
     return {
         "id": msg_id,
@@ -143,7 +143,7 @@ def encode_message(message):
         text = opt.get("value", "")
         value = _hex_bytes(text)
         out += code.to_bytes(2, "big")
-        out += len(text).to_bytes(2, "big")
+        out += len(value).to_bytes(2, "big")
         out += value
     if len(out) > MAX_MESSAGE:
         raise ValueError("message exceeds the size limit")
@@ -161,6 +161,8 @@ def pad_length(size, block, minimum=MIN_PAD):
     if minimum > block:
         raise ValueError("minimum must not exceed the block")
     pad = (-size) % block
+    if pad < minimum:
+        pad += block
     return pad
 
 
@@ -169,7 +171,7 @@ def apply_padding(message, block=QUERY_BLOCK, minimum=MIN_PAD):
     if not isinstance(message, Mapping):
         raise ValueError("message must be a mapping")
     options = [dict(opt) for opt in message.get("options", ())]
-    stripped = [dict(opt) for opt in options]
+    stripped = [opt for opt in options if opt.get("code") != PAD_CODE]
     base = dict(message)
     base["options"] = stripped + [{"code": PAD_CODE, "value": ""}]
     size = len(_hex_bytes(encode_message(base)))
@@ -193,6 +195,8 @@ def strip_padding(message):
         if opt.get("code") == PAD_CODE:
             found += 1
             value = _hex_bytes(opt.get("value", ""))
+            if any(value):
+                raise ValueError("padding must be zero bytes")
             continue
         kept.append(dict(opt))
     if found > 1:
@@ -240,12 +244,14 @@ def pad_response(message, policy):
     reply["flags"] = int(message.get("flags", 0)) | 0x8000
     kept = [dict(opt) for opt in message.get("options", ()) if opt.get("code") != PAD_CODE]
     base = dict(reply)
-    base["options"] = kept + [{"code": PAD_CODE, "value": ""}]
-    size = len(encode_message(base))
+    base["options"] = kept
+    size = len(_hex_bytes(encode_message(base)))
     if size >= aligned:
         wire = encode_message(base)
         return {"message": base, "wire": wire, "padding": 0}
-    pad = aligned - size
+    while aligned - size < 4:
+        aligned += block
+    pad = aligned - size - 4
     base = dict(reply)
     base["options"] = kept + [{"code": PAD_CODE, "value": "00" * pad}]
     wire = encode_message(base)
@@ -270,13 +276,12 @@ def exchange(request, policy, state):
     for counter in ("queries", "padded", "rejected"):
         if not isinstance(stats.get(counter), int):
             raise ValueError("session counters are malformed")
-    stats["queries"] += 1
     try:
         message = decode_message(request.get("wire"))
     except ValueError:
         stats["rejected"] += 1
         return _fail("wire")
-    key = message["qname"]
+    key = message["id"]
     if key in replies:
         record = replies[key]
         return {
@@ -305,7 +310,7 @@ def exchange(request, policy, state):
     digest = digest_record(record)
     replies[key] = record
     stats["queries"] += 1
-    stats["padded"] += 1 if padded["padding"] else 0
+    stats["padded"] += 1
     return {
         "ok": True,
         "reason": None,
